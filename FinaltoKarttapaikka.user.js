@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Final to karttapaikka + reviewer map
 // @namespace    http://tampermonkey.net/
-// @version      0.98
+// @version      0.99
 // @description  Add Kansalaisen Karttapaikka links and an interactive MML/OSM/Google map (waypoints, range rings, road-owner overlay, swine fever zones, coordinate search) to the geocache review page
 // @author       Veli-Pekka Eloranta
 // @match        https://*.geocaching.com/*
@@ -1406,11 +1406,39 @@
         if (v !== null && v.trim()) { GM_setValue(SAT_TOKEN, v.trim()); }
     });
 
+    // The review page marks the posted coordinates Physical or Virtual -- the
+    // radio pair shown right next to them -- and data-postedcoordinatetype
+    // carries the saved choice: 1 = Physical, 2 = Virtual. That is a per-cache
+    // answer from the site itself, so it beats guessing from the cache type.
+    // Returns true, false, or null when the page says neither.
+    function postedIsPhysical(data) {
+        const t = data.getAttribute('data-postedcoordinatetype');
+        if (t === '1') return true;
+        if (t === '2') return false;
+        const phys = document.getElementById('ctl00_ContentBody_CacheDetails_pcPhysical');
+        const virt = document.getElementById('ctl00_ContentBody_CacheDetails_pcVirtual');
+        if (phys && phys.checked) return true;
+        if (virt && virt.checked) return false;
+        return null;
+    }
+
     // Physical containers only: 219 = Stages of a Multicache, 220 = Final
     // Location. Question to Answer, Parking, Trailhead and Reference Point have
     // nothing buried at them, so they do not take up saturation space.
+    //
+    // The posted coordinates count too whenever they are marked physical: a
+    // multi-cache starts at them, and that first stage reserves saturation
+    // space exactly like the final does. They used to be included only when
+    // the cache had no stage or final waypoints at all, which silently left a
+    // multi's starting point out of the message.
     function satCoordinates(data) {
         const out = [];
+        const pla = parseFloat(data.getAttribute('data-latitude'));
+        const plo = parseFloat(data.getAttribute('data-longitude'));
+        const posted = (!isNaN(pla) && !isNaN(plo)) ? formatDdm(pla, plo) : null;
+        const physical = postedIsPhysical(data);
+        if (posted && physical === true) { out.push(posted); }
+
         const n = parseInt(data.getAttribute('data-wp_count'), 10) || 0;
         for (let i = 0; i < n; i++) {
             const t = data.getAttribute('data-wp_' + i + '_type');
@@ -1419,13 +1447,12 @@
             const lo = parseFloat(data.getAttribute('data-wp_' + i + '_longitude'));
             if (!isNaN(la) && !isNaN(lo)) { out.push(formatDdm(la, lo)); }
         }
-        if (!out.length) {
-            // A traditional (or anything without stages): the posted coordinates
-            // are the ones the saturation check is about.
-            const la = parseFloat(data.getAttribute('data-latitude'));
-            const lo = parseFloat(data.getAttribute('data-longitude'));
-            if (!isNaN(la) && !isNaN(lo)) { out.push(formatDdm(la, lo)); }
-        }
+
+        // Nothing physical found and the page does not say what the posted
+        // coordinates are (older markup): fall back to them, as before. When
+        // they are known to be virtual, falling back would name a bogus spot
+        // in a message that reserves it for three months, so return nothing.
+        if (!out.length && posted && physical === null) { out.push(posted); }
         return out.join(', ');
     }
 
@@ -1444,9 +1471,17 @@
         link.title = 'Avaa Disable-loki saturaatiotekstillä';
         link.textContent = 'Saturaatio OK';
         link.addEventListener('click', function () {
+            const coords = satCoordinates(data);
+            // With nothing physical to quote, the placeholder stays in the
+            // draft. A visible XXXXXX is far safer than a message that names
+            // the wrong spot and reserves it for three months.
+            if (!coords) {
+                console.warn('[kpRevScript] fyysisia koordinaatteja ei loytynyt, ' +
+                    'paikkamerkki jatetaan lokitekstiin');
+            }
             GM_setValue(SAT_HAND, {
                 gc: gc,
-                text: satText().split(satToken()).join(satCoordinates(data)),
+                text: coords ? satText().split(satToken()).join(coords) : satText(),
                 at: Date.now()
             });
         });
