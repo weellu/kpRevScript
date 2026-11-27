@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Enhanced Litmus View
 // @namespace    http://tampermonkey.net/
-// @version      1.06
+// @version      1.07
 // @description  Add MML/OSM/Google map layers, road-owner & cadastral overlays, distance measurement and a WGS84 DDM coordinate picker to the reviewer Litmus Test page; hide the page bottom bar and rebuild its Query Radius control under the map; suggest free (non-saturating) spots for a cache that fails the 161 m rule
 // @author       Veli-Pekka Eloranta
 // @match        https://admin.geocaching.com/LitmusTest/*
@@ -572,6 +572,15 @@
             '.kp-spotbox{background:#fff;padding:6px 8px;border-radius:4px;font-size:12px;' +
             'box-shadow:0 1px 5px rgba(0,0,0,0.4);max-width:270px;}' +
             '.kp-spot-row{margin-top:3px;}' +
+            '.kp-spot-hint{margin-top:5px;color:#666;font-size:11px;}' +
+            // Leaflet's divIcon draws a white box by default; the dot is ours.
+            '.kp-spot-icon{background:none;border:none;}' +
+            '.kp-spot-pin{width:14px;height:14px;margin:3px;border-radius:50%;border:3px solid #2b8a3e;' +
+            'background:#8ce99a;box-shadow:0 1px 4px rgba(0,0,0,0.45);cursor:grab;}' +
+            '.kp-spot-pin:active{cursor:grabbing;}' +
+            '.kp-spot-pin.kp-pin-tight{border-color:#f59f00;background:#ffec99;}' +
+            '.kp-spot-pin.kp-pin-over{border-color:#e03131;background:#ffc9c9;}' +
+            '.kp-warn{color:#a1690a;font-weight:bold;}' +
             '.kp-spot-note{margin-top:5px;color:#a1690a;}' +
             '.kp-spot-coord{font-family:monospace;}' +
             '.kp-spot-copy{margin-left:4px;padding:1px 6px;cursor:pointer;border:1px solid #888;' +
@@ -929,6 +938,7 @@
         // lähimmät vapaat paikat: renkaittain ulospäin saturoivasta pisteestä,
         // pienin siirto ensin, ja varmistaa OSM:stä ettei paikka ole vedessä
         // tai rakennuksen päällä.
+        const SAT_MIN = 161;      // geocaching.comin saturaatiosääntö
         const SAT_SAFE = 166;     // 161 m + marginaali pyöristyksille
         const SPOT_MAX = 500;     // kuinka kaukaa alkuperäisestä etsitään
         const SPOT_STEP = 10;     // rengasväli metreinä
@@ -938,6 +948,13 @@
 
         let spotActive = false, spotLink = null, spotLayers = [];
         let spotBoxCtl = null, spotBoxDiv = null, spotNote = '';
+        // Kept around for the drag handlers: what the pins measure themselves
+        // against, which point they are standing in for, and which of them
+        // are currently on the map.
+        let spotBlockers = [], spotTarget = null, spotShown = [];
+        // Rebuilding the layers mid-drag would tear the pin out of the hand
+        // holding it, so a re-render that lands during a drag waits for it.
+        let spotDragging = false, spotPendingRender = null;
 
         // Every physical point the moved one must stay 161 m away from:
         // neighbours that are not archived (unpublished and disabled ones
@@ -965,8 +982,7 @@
         // comes first. Spots closer than SPOT_APART to one already found are
         // skipped, which spreads the suggestions around instead of returning
         // three variations of the same direction.
-        function findFreeSpots(origin, exclude) {
-            const blockers = saturationBlockers(exclude);
+        function findFreeSpots(origin, blockers) {
             const found = [];
             for (let r = SPOT_STEP; r <= SPOT_MAX; r += SPOT_STEP) {
                 const astep = Math.min(45, Math.max(2, 360 / ((2 * Math.PI * r) / 15)));
@@ -982,7 +998,7 @@
                         // A spot whose own 161 m circle reaches past the page's
                         // query radius is judged on neighbours the page never
                         // fetched, so say so instead of implying it is clear.
-                        edge: !!(knownRadius && cacheRef.distanceTo(ll) + 161 > knownRadius)
+                        edge: !!(knownRadius && cacheRef.distanceTo(ll) + SAT_MIN > knownRadius)
                     });
                     if (found.length >= SPOT_POOL) return found;
                 }
@@ -996,14 +1012,29 @@
             if (s.terrain === 'pending') return '<span class="kp-wait">tarkistetaan…</span>';
             return '<span class="kp-wait">ei tarkistettu</span>';
         }
+        // Clearance to the nearest physical point, judged against the rule
+        // itself. Dragging a pin is free-hand, so the spot has to say out
+        // loud when the hand has gone too close.
+        function clearLabel(s) {
+            const d = fmtDist(s.clear);
+            if (s.clear < SAT_MIN) return '<span class="kp-bad">' + d + ' ✗ alle 161 m</span>';
+            if (s.clear < SAT_SAFE) return '<span class="kp-warn">' + d + ' – niukasti yli</span>';
+            return '<span class="kp-ok">' + d + ' ✓</span>';
+        }
+        function spotState(s) {
+            if (s.clear < SAT_MIN) return 'kp-pin-over';
+            if (s.clear < SAT_SAFE) return 'kp-pin-tight';
+            return 'kp-pin-ok';
+        }
         function spotPopupHtml(s, i) {
             const lat = s.ll.lat, lng = s.ll.lng;
             const gc = s.nearest ? (s.nearest.gcCode || s.nearest.parentCacheGCCode || '') : '';
-            return '<b>Vapaa paikka ' + (i + 1) + '</b><br>' +
+            return '<b>Vapaa paikka ' + (i + 1) + '</b>' +
+                (s.userMoved ? ' <small>(siirretty)</small>' : '') + '<br>' +
                 '<span class="kp-spot-coord">' + fmtCoord(lat, lng) + '</span>' +
                 ' <button class="kp-spot-copy" type="button">Kopioi</button>' +
                 '<br>Siirto: <b>' + fmtDist(s.move) + ' suuntaan ' + fmtBearing(s.brg) + '</b>' +
-                '<br>Lähin fyysinen piste: ' + fmtDist(s.clear) +
+                '<br>Lähin fyysinen piste: ' + clearLabel(s) +
                 (gc ? ' (' + escapeHtml(gc) + ')' : '') +
                 '<br>Maasto: ' + terrainLabel(s) +
                 (s.edge ? '<br><span class="kp-bad">⚠ Kyselysäteen reunalla</span> — ' +
@@ -1012,13 +1043,14 @@
                 ' · <a target="_blank" href="' + googleMapsLink(lat, lng) + '">Google Maps</a>';
         }
 
-        // Copy buttons live inside popup HTML, so they are wired when the
-        // popup opens rather than when the string is built.
-        map.on('popupopen', function (e) {
-            const el = e.popup.getElement();
+        // Copy buttons live inside popup HTML. A popup is wired when it opens,
+        // and again whenever its content is rebuilt under an open popup --
+        // which dragging does on every mouse move.
+        function wireSpotPopup(el) {
             const btn = el && el.querySelector('.kp-spot-copy');
             const txt = el && el.querySelector('.kp-spot-coord');
-            if (!btn || !txt) return;
+            if (!btn || !txt || btn._kpWired) return;
+            btn._kpWired = true;
             L.DomEvent.on(btn, 'click', function (ev) {
                 L.DomEvent.preventDefault(ev);
                 const v = txt.textContent;
@@ -1028,7 +1060,56 @@
                 btn.textContent = 'Kopioitu!';
                 setTimeout(function () { btn.textContent = old; }, 1200);
             });
-        });
+        }
+        map.on('popupopen', function (e) { wireSpotPopup(e.popup.getElement()); });
+
+        // Everything a dragged pin has to recompute about itself: how far and
+        // which way it now sits from the original point, what it is closest
+        // to, and whether it has drifted past the edge of the queried area.
+        function recalcSpot(s) {
+            s.move = s.origin.distanceTo(s.ll);
+            s.brg = bearingDeg(s.origin, s.ll);
+            const near = nearestBlocker(s.ll, spotBlockers);
+            s.clear = near ? near.d : Infinity;
+            s.nearest = near ? near.p : null;
+            s.edge = !!(knownRadius && cacheRef.distanceTo(s.ll) + SAT_MIN > knownRadius);
+        }
+        // Move the pin's own layers and text to wherever it is now. The icon
+        // is never replaced (setIcon would rebuild the element mid-drag and
+        // drop the drag); only the inner dot's class changes.
+        function refreshSpot(s) {
+            if (s._line) { s._line.setLatLngs([s.origin, s.ll]); }
+            if (s._circle) { s._circle.setLatLng(s.ll); }
+            if (!s._marker) return;
+            const el = s._marker.getElement();
+            const pin = el && el.querySelector('.kp-spot-pin');
+            if (pin) { pin.className = 'kp-spot-pin ' + spotState(s); }
+            s._marker.setPopupContent(spotPopupHtml(s, s._index));
+            if (s._marker.isPopupOpen && s._marker.isPopupOpen()) {
+                wireSpotPopup(s._marker.getPopup().getElement());
+            }
+        }
+
+        // A dragged pin is somewhere new, so its terrain verdict is stale.
+        // Re-check that one point; a later drag wins over an answer still in
+        // flight, which the sequence number settles.
+        let spotCheckSeq = 0;
+        function recheckTerrain(s) {
+            const seq = ++spotCheckSeq;
+            s._seq = seq;
+            s.terrain = 'pending';
+            refreshSpot(s); updateSpotBox();
+            terrainCheck([s], function (flags, problem) {
+                if (!spotActive || s._seq !== seq) return;
+                s.terrain = flags ? (flags[0] ? 'bad' : 'ok') : null;
+                if (!flags) {
+                    spotNote = 'Maastoa ei voitu tarkistaa' +
+                        (problem ? ' (' + escapeHtml(problem) + ')' : '') + '. ' +
+                        'Tarkista kartalta ettei paikka ole vedessä tai rakennuksella.';
+                }
+                refreshSpot(s); updateSpotBox();
+            });
+        }
 
         const SpotBox = L.Control.extend({
             options: { position: 'bottomright' },
@@ -1041,44 +1122,101 @@
         function clearSpots() {
             spotLayers.forEach(function (l) { if (map.hasLayer(l)) { map.removeLayer(l); } });
             spotLayers = [];
+            spotShown = [];
+            spotDragging = false; spotPendingRender = null;
             if (spotBoxCtl) { map.removeControl(spotBoxCtl); spotBoxCtl = null; spotBoxDiv = null; }
         }
-        function renderSpots(target, pool) {
-            spotLayers.forEach(function (l) { if (map.hasLayer(l)) { map.removeLayer(l); } });
-            spotLayers = [];
-            // A spot the terrain check rejected drops out and the next
-            // candidate takes its place.
-            const shown = pool.filter(function (s) { return s.terrain !== 'bad'; }).slice(0, SPOT_SHOW);
-            shown.forEach(function (s, i) {
-                const marker = L.circleMarker(s.ll, {
-                    radius: 8, color: '#2b8a3e', weight: 3, fillColor: '#8ce99a', fillOpacity: 0.9
-                }).addTo(map).bindPopup(spotPopupHtml(s, i));
-                spotLayers.push(marker);
-                spotLayers.push(L.polyline([s.origin, s.ll], {
-                    color: '#2b8a3e', weight: 2, opacity: 0.7, dashArray: '4 6'
-                }).addTo(map));
-                // Its own 161 m circle, so the clearance is visible too.
-                spotLayers.push(L.circle(s.ll, {
-                    radius: 161, color: '#2b8a3e', weight: 1, opacity: 0.6, fill: false
-                }).addTo(map));
-                s._index = i;
-            });
+
+        // The box is rebuilt on its own, without touching the layers, so a
+        // pin being dragged is never torn down underneath the mouse.
+        function updateSpotBox() {
             let html = '<b>Vapaat paikat</b>';
-            if (target && target.name) { html += '<br><small>' + escapeHtml(target.name) + '</small>'; }
-            if (!shown.length) { html += '<div class="kp-spot-row">Ei ehdotuksia.</div>'; }
-            shown.forEach(function (s, i) {
+            if (spotTarget && spotTarget.name) {
+                html += '<br><small>' + escapeHtml(spotTarget.name) + '</small>';
+            }
+            if (!spotShown.length) { html += '<div class="kp-spot-row">Ei ehdotuksia.</div>'; }
+            spotShown.forEach(function (s, i) {
                 html += '<div class="kp-spot-row"><b>' + (i + 1) + '.</b> ' + fmtDist(s.move) +
-                    ' ' + fmtBearing(s.brg) + ' · ' + terrainLabel(s) +
+                    ' ' + fmtBearing(s.brg) + ' · ' + clearLabel(s) + ' · ' + terrainLabel(s) +
                     (s.edge ? ' <span class="kp-bad">⚠</span>' : '') + '</div>';
             });
-            if (shown.some(function (s) { return s.edge; })) {
+            if (spotShown.some(function (s) { return s.edge; })) {
                 html += '<div class="kp-spot-note">⚠ Merkityt ovat kyselysäteen' +
                     (knownRadius ? ' (' + fmtDist(knownRadius) + ')' : '') +
                     ' reunalla: kauempia naapureita ei ole haettu. Kasvata sädettä ja aja uudelleen.</div>';
             }
             if (spotNote) { html += '<div class="kp-spot-note">' + spotNote + '</div>'; }
+            if (spotShown.length) {
+                html += '<div class="kp-spot-hint">Raahaa nastaa hienosäätääksesi: koordinaatit, ' +
+                    'siirto ja 161 m etäisyys päivittyvät, ja maasto tarkistetaan uudelleen.</div>';
+            }
             if (!spotBoxCtl) { spotBoxCtl = new SpotBox(); map.addControl(spotBoxCtl); }
             if (spotBoxDiv) { spotBoxDiv.innerHTML = html; }
+        }
+
+        function renderSpots(target, pool) {
+            if (spotDragging) {
+                spotPendingRender = { target: target, pool: pool };
+                spotTarget = target;
+                spotShown.forEach(function (s) { refreshSpot(s); });
+                updateSpotBox();
+                return;
+            }
+            spotLayers.forEach(function (l) { if (map.hasLayer(l)) { map.removeLayer(l); } });
+            spotLayers = [];
+            spotTarget = target;
+            // A spot the terrain check rejected drops out and the next
+            // candidate takes its place -- unless the reviewer put it there by
+            // hand, in which case it stays and says what is wrong with it.
+            spotShown = pool.filter(function (s) {
+                return s.userMoved || s.terrain !== 'bad';
+            }).slice(0, SPOT_SHOW);
+
+            spotShown.forEach(function (s, i) {
+                s._index = i;
+                const marker = L.marker(s.ll, {
+                    draggable: true,
+                    keyboard: true,
+                    title: 'Raahaa hienosäätääksesi',
+                    zIndexOffset: 1000,
+                    icon: L.divIcon({
+                        className: 'kp-spot-icon',
+                        html: '<div class="kp-spot-pin ' + spotState(s) + '"></div>',
+                        iconSize: [20, 20], iconAnchor: [10, 10], popupAnchor: [0, -12]
+                    })
+                }).addTo(map).bindPopup(spotPopupHtml(s, i));
+                const line = L.polyline([s.origin, s.ll], {
+                    color: '#2b8a3e', weight: 2, opacity: 0.7, dashArray: '4 6'
+                }).addTo(map);
+                // Its own 161 m circle, so the clearance is visible too.
+                const circle = L.circle(s.ll, {
+                    radius: SAT_MIN, color: '#2b8a3e', weight: 1, opacity: 0.6, fill: false
+                }).addTo(map);
+                s._marker = marker; s._line = line; s._circle = circle;
+                spotLayers.push(marker, line, circle);
+
+                marker.on('dragstart', function () {
+                    spotDragging = true;
+                    s.userMoved = true;
+                    s.terrain = null;          // the old verdict was about the old spot
+                });
+                marker.on('drag', function () {
+                    s.ll = marker.getLatLng();
+                    recalcSpot(s); refreshSpot(s); updateSpotBox();
+                });
+                marker.on('dragend', function () {
+                    spotDragging = false;
+                    s.ll = marker.getLatLng();
+                    recalcSpot(s); refreshSpot(s);
+                    recheckTerrain(s);         // refreshes and redraws the box itself
+                    if (spotPendingRender) {   // a verdict arrived mid-drag
+                        const r = spotPendingRender;
+                        spotPendingRender = null;
+                        renderSpots(r.target, r.pool);
+                    }
+                });
+            });
+            updateSpotBox();
         }
 
         function suggestSpots() {
@@ -1092,7 +1230,8 @@
             spotNote = conflicted.length > 1 ?
                 'Myös muut pisteet saturoivat (' + conflicted.length +
                 ' kpl); ehdotukset koskevat ylläolevaa. Muut pisteet on laskettu paikoilleen.' : '';
-            const pool = findFreeSpots(target._ll, target);
+            spotBlockers = saturationBlockers(target);
+            const pool = findFreeSpots(target._ll, spotBlockers);
             if (!pool.length) {
                 spotNote = 'Vapaata paikkaa ei löytynyt ' + fmtDist(SPOT_MAX) + ' säteeltä.';
                 renderSpots(target, []);
