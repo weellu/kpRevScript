@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Enhanced Litmus View
 // @namespace    http://tampermonkey.net/
-// @version      1.07
+// @version      1.08
 // @description  Add MML/OSM/Google map layers, road-owner & cadastral overlays, distance measurement and a WGS84 DDM coordinate picker to the reviewer Litmus Test page; hide the page bottom bar and rebuild its Query Radius control under the map; suggest free (non-saturating) spots for a cache that fails the 161 m rule
 // @author       Veli-Pekka Eloranta
 // @match        https://admin.geocaching.com/LitmusTest/*
@@ -956,16 +956,20 @@
         // holding it, so a re-render that lands during a drag waits for it.
         let spotDragging = false, spotPendingRender = null;
 
-        // Every physical point the moved one must stay 161 m away from:
-        // neighbours that are not archived (unpublished and disabled ones
-        // still count), plus the reviewed cache's own other physical points.
-        function saturationBlockers(exclude) {
+        // Every physical point a moved point must stay 161 m away from:
+        // other caches' points that are not archived -- unpublished and
+        // disabled ones still take up space.
+        //
+        // The reviewed cache's own points are NOT in this list. The 161 m
+        // rule governs the distance between caches, not the distance between
+        // one cache's own stages, and the Litmus test says the same thing in
+        // its data: every resultItem pairs one of our points with another
+        // cache's point, never two of ours. Counting our own points made a
+        // dragged pin saturate against the very cache it is being moved for.
+        function saturationBlockers() {
             const list = [];
             collected.others.forEach(function (o) {
                 if (!o.isArchived && o._ll) { list.push({ ll: o._ll, p: o }); }
-            });
-            collected.ours.forEach(function (o) {
-                if (o !== exclude && o._ll) { list.push({ ll: o._ll, p: o }); }
             });
             return list;
         }
@@ -1034,7 +1038,7 @@
                 '<span class="kp-spot-coord">' + fmtCoord(lat, lng) + '</span>' +
                 ' <button class="kp-spot-copy" type="button">Kopioi</button>' +
                 '<br>Siirto: <b>' + fmtDist(s.move) + ' suuntaan ' + fmtBearing(s.brg) + '</b>' +
-                '<br>Lähin fyysinen piste: ' + clearLabel(s) +
+                '<br>Lähin muun kätkön piste: ' + clearLabel(s) +
                 (gc ? ' (' + escapeHtml(gc) + ')' : '') +
                 '<br>Maasto: ' + terrainLabel(s) +
                 (s.edge ? '<br><span class="kp-bad">⚠ Kyselysäteen reunalla</span> — ' +
@@ -1230,7 +1234,7 @@
             spotNote = conflicted.length > 1 ?
                 'Myös muut pisteet saturoivat (' + conflicted.length +
                 ' kpl); ehdotukset koskevat ylläolevaa. Muut pisteet on laskettu paikoilleen.' : '';
-            spotBlockers = saturationBlockers(target);
+            spotBlockers = saturationBlockers();
             const pool = findFreeSpots(target._ll, spotBlockers);
             if (!pool.length) {
                 spotNote = 'Vapaata paikkaa ei löytynyt ' + fmtDist(SPOT_MAX) + ' säteeltä.';
