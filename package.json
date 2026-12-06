@@ -1,0 +1,14 @@
+{
+  "name": "kprevscript-tests",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Testit kpRevScript-userscripteille. Ei julkaista; userscriptit toimivat ilman tata.",
+  "type": "module",
+  "scripts": {
+    "test": "node test/run.mjs"
+  },
+  "devDependencies": {
+    "jsdom": "^29.1.1",
+    "leaflet": "^1.9.4"
+  }
+}
